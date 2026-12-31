@@ -1,0 +1,59 @@
+name: Publish
+
+# Started by hand. Makes the page and the release belong to GitHub's robot.
+# It takes the files from the draft release with the same tag, checks them, and publishes them as a new release.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of the draft release, like v1.6.0
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Get the page files
+        uses: actions/checkout@v4
+
+      - name: Get the files from the draft
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Not a version tag"; exit 1; }
+          mkdir ../files
+          gh api "repos/$REPO/releases?per_page=100" --jq "[.[] | select(.draft and .tag_name == \"$TAG\")]" > ../draft.json
+          [ "$(jq length ../draft.json)" = 1 ] || { echo "There must be exactly one draft for this tag"; exit 1; }
+          jq -r '.[0].name' ../draft.json > ../title.txt
+          jq -r '.[0].body' ../draft.json > ../notes.md
+          jq -r '.[0].assets[] | [.id, .name, .digest] | @tsv' ../draft.json | while IFS=$'\t' read -r id name digest; do
+            gh api -H "Accept: application/octet-stream" "repos/$REPO/releases/assets/$id" > "../files/$name"
+            echo "${digest#sha256:}  ../files/$name" | sha256sum -c -
+          done
+          grep -E '^file [0-9a-f]{64} ' ../files/mods.txt | while read -r _ sha _ name _; do
+            echo "$sha  ../files/$name" | sha256sum -c -
+          done
+
+      - name: Give the page one clean start by the robot
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout --orphan clean
+          git add -A
+          git commit -m "Invokyr Mods $TAG"
+          git push --force origin clean:main
+
+      - name: Publish the release
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" ../files/* --repo "$REPO" --target main --title "$(cat ../title.txt)" --notes-file ../notes.md --latest
